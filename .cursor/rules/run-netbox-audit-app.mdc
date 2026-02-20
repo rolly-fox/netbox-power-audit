@@ -1,0 +1,13 @@
+---
+description: How to run the NetBox Power Port Audit desktop app in this project
+globs: netbox_power_port_audit_app.py,run_app.bat,run_app.ps1
+alwaysApply: false
+---
+
+# Running the NetBox Power Port Audit App
+
+- **Preferred**: Use the project venv so PATH is not required:
+  - From a terminal: `venv\Scripts\python.exe netbox_power_port_audit_app.py`
+  - Or double-click `run_app.bat` (it tries the venv first, then `py` / `python` / `python3`).
+- **From Cursor**: Run the same venv command in the integrated terminal, or run `run_app.bat` from the project root.
+- If the shell does not have `python` or `py` in PATH, always use the full path to the venv: `c:\Users\RolandoR\power\venv\Scripts\python.exe` (adjust drive/path if different).

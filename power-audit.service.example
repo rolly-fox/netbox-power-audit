@@ -1,0 +1,21 @@
+# Example systemd unit for power_audit executable (templated)
+# Copy to /etc/systemd/system/power-audit.service and:
+#   sudo cp power-audit.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now power-audit
+# Secrets: put NETBOX_URL, NETBOX_TOKEN in /etc/power-audit/power-audit.env (chmod 600).
+
+[Unit]
+Description=NetBox Device Type Power Audit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/power-audit/power-audit.env
+ExecStart=/mnt/data/dist/pyinstaller/linux/power_audit/power_audit export-netbox -o /mnt/data/export.csv
+WorkingDirectory=/workspace
+User=power-audit
+
+[Install]
+WantedBy=multi-user.target

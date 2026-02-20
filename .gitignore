@@ -17,6 +17,7 @@ build/
 
 # Local / output
 *.csv
+*.jsonl
 !requirements.txt
 
 # IDE / OS
@@ -25,6 +26,9 @@ build/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Secrets / env
+.env
 
 # App data (cache lives in user dir, but if any local)
 *.json

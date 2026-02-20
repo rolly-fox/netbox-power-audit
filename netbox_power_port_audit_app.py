@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 NetBox Power Port Audit - MVP desktop app.
-Read-only: fetches device types and power port templates, exports to CSV.
+Read-only: fetches device types and power port templates; exports to CSV and JSONL
+(audit rows JSONL and raw device types JSONL with full NetBox fields).
 """
 
 import csv
@@ -464,6 +465,143 @@ def write_csv(rows: list[dict], path: Path) -> None:
         w.writerows(rows)
 
 
+def _build_audit_rows_with_ids(
+    device_types: list[dict], power_ports_by_dt_id: dict
+) -> tuple[list[dict], list[tuple[int, Optional[int]]]]:
+    """Same as build_audit_rows but also returns list of (dt_id, pp_template_id) per row for JSONL metadata."""
+    rows = []
+    meta: list[tuple[int, Optional[int]]] = []
+    for dt in device_types:
+        dt_id = dt.get("id")
+        if dt_id is None:
+            continue
+        manufacturer = _manufacturer_from_dt(dt)
+        model = _norm(dt.get("model"))
+        pp_list = power_ports_by_dt_id.get(dt_id, [])
+        count_pp = len(pp_list)
+        if not pp_list:
+            rows.append({
+                "Manufacturer": manufacturer, "Model Name": model, "Power Port": "",
+                "Name of power port": "", "Type": "", "Maximum draw": "", "Allocated Draw": "", "Description": "",
+            })
+            meta.append((dt_id, None))
+            continue
+        for idx, pp in enumerate(pp_list, start=1):
+            max_draw = _numeric(pp.get("maximum_draw"))
+            alloc_draw = _numeric(pp.get("allocated_draw"))
+            power_port_label = f"{idx} of {count_pp}" if count_pp > 1 else "1 of 1"
+            pp_id = pp.get("id") if isinstance(pp.get("id"), int) else None
+            rows.append({
+                "Manufacturer": manufacturer, "Model Name": model, "Power Port": power_port_label,
+                "Name of power port": _norm(pp.get("name")), "Type": _power_port_type_value(pp),
+                "Maximum draw": str(int(max_draw)) if max_draw is not None else "",
+                "Allocated Draw": str(int(alloc_draw)) if alloc_draw is not None else "",
+                "Description": _norm(pp.get("description")),
+            })
+            meta.append((dt_id, pp_id))
+    return rows, meta
+
+
+def write_jsonl_rows(
+    path: Path,
+    rows: list[dict],
+    meta: list[tuple[int, Optional[int]]],
+    base_url: str,
+    cache_used: bool,
+    endpoint_variant: str,
+) -> None:
+    """Stream audit rows as newline-delimited JSON; one object per line with CSV keys + metadata. No token."""
+    exported_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base_url_safe = (base_url or "").rstrip("/")
+    with open(path, "w", encoding="utf-8") as f:
+        for i, row in enumerate(rows):
+            dt_id, pp_id = meta[i] if i < len(meta) else (0, None)
+            obj = dict(row)
+            obj["_export_type"] = "power_port_audit_row"
+            obj["_exported_at"] = exported_at
+            obj["_netbox_base_url"] = base_url_safe
+            obj["_netbox_device_type_id"] = dt_id
+            obj["_netbox_power_port_template_id"] = pp_id
+            obj["_cache_used"] = cache_used
+            obj["_endpoint_variant"] = endpoint_variant
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def write_jsonl_device_types_raw(path: Path, device_types: list[dict], base_url: str) -> None:
+    """Stream raw NetBox device type objects as JSONL; each line is wrapper with device_type = exact raw object."""
+    exported_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base_url_safe = (base_url or "").rstrip("/")
+    with open(path, "w", encoding="utf-8") as f:
+        for dt in device_types:
+            obj = {
+                "_export_type": "netbox_device_type_raw",
+                "_exported_at": exported_at,
+                "_netbox_base_url": base_url_safe,
+                "device_type": dt,
+            }
+            f.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
+
+
+def validate_export_outputs(
+    csv_path: Path,
+    jsonl_path: Path,
+    raw_jsonl_path: Path,
+    expected_row_count: int,
+    expected_device_type_count: int,
+) -> tuple[bool, str]:
+    """
+    Validate export files: JSONL line counts match, first few lines valid JSON.
+    Returns (ok, message). Logs details and returns False on any failure.
+    """
+    errors = []
+    try:
+        with open(csv_path, encoding="utf-8") as f:
+            csv_count = sum(1 for _ in f)
+        csv_lines = (csv_count - 1) if csv_count >= 1 else 0  # subtract header
+        if csv_lines != expected_row_count:
+            errors.append(f"CSV row count {csv_lines} != expected {expected_row_count}")
+    except Exception as e:
+        errors.append(f"CSV read: {e}")
+        logger.warning("Validation CSV read: %s", e)
+    try:
+        with open(jsonl_path, encoding="utf-8") as f:
+            jsonl_lines = f.readlines()
+        if len(jsonl_lines) != expected_row_count:
+            errors.append(f"Audit JSONL line count {len(jsonl_lines)} != expected {expected_row_count}")
+        for idx, line in enumerate(jsonl_lines[:3]):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                json.loads(line)
+            except json.JSONDecodeError as e:
+                errors.append(f"Audit JSONL line {idx + 1} invalid JSON: {e}")
+                logger.warning("Validation audit JSONL line %s: %s", idx + 1, e)
+    except Exception as e:
+        errors.append(f"Audit JSONL read: {e}")
+        logger.warning("Validation audit JSONL: %s", e)
+    try:
+        with open(raw_jsonl_path, encoding="utf-8") as f:
+            raw_lines = f.readlines()
+        if len(raw_lines) != expected_device_type_count:
+            errors.append(f"Raw device types JSONL line count {len(raw_lines)} != expected {expected_device_type_count}")
+        for idx, line in enumerate(raw_lines[:3]):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                json.loads(line)
+            except json.JSONDecodeError as e:
+                errors.append(f"Raw JSONL line {idx + 1} invalid JSON: {e}")
+                logger.warning("Validation raw JSONL line %s: %s", idx + 1, e)
+    except Exception as e:
+        errors.append(f"Raw JSONL read: {e}")
+        logger.warning("Validation raw JSONL: %s", e)
+    if errors:
+        return False, "; ".join(errors)
+    return True, ""
+
+
 # -----------------------------------------------------------------------------
 # Incremental Sync Worker (background, does not clear cache)
 # -----------------------------------------------------------------------------
@@ -522,7 +660,7 @@ class IncrementalSyncWorker(QThread):
 # Audit Worker (background thread)
 # -----------------------------------------------------------------------------
 class AuditWorker(QThread):
-    finished_success = Signal(str)  # path
+    finished_success = Signal(object)  # dict: csv_path, jsonl_path, raw_jsonl_path, validation_warning
     finished_error = Signal(str)
     progress = Signal(int, int)  # current, total
 
@@ -533,6 +671,7 @@ class AuditWorker(QThread):
         cache_key: Optional[str],
         cache_enabled: bool,
         csv_path: Path,
+        base_url: str,
     ):
         super().__init__()
         self.client = client
@@ -540,12 +679,14 @@ class AuditWorker(QThread):
         self.cache_key = cache_key
         self.cache_enabled = cache_enabled
         self.csv_path = csv_path
+        self.base_url = base_url or ""
 
     def run(self) -> None:
         try:
             device_types = []
             power_ports_by_dt_id = {}
             endpoint_sig = ""
+            cache_used = False
 
             if self.cache_enabled and self.cache_key:
                 entry = self.cache.get(self.cache_key)
@@ -553,6 +694,7 @@ class AuditWorker(QThread):
                     device_types = entry.get("device_types", [])
                     power_ports_by_dt_id = entry.get("power_ports", {})
                     endpoint_sig = entry.get("endpoint", "")
+                    cache_used = True
 
             if not device_types:
                 self.progress.emit(0, 2)
@@ -575,9 +717,72 @@ class AuditWorker(QThread):
             else:
                 self.progress.emit(len(device_types), len(device_types))
 
-            rows = build_audit_rows(device_types, power_ports_by_dt_id)
-            write_csv(rows, self.csv_path)
-            self.finished_success.emit(str(self.csv_path))
+            rows, meta = _build_audit_rows_with_ids(device_types, power_ports_by_dt_id)
+            csv_ok, jsonl_ok, raw_ok = False, False, False
+            jsonl_path = self.csv_path.with_suffix(".jsonl")
+            raw_jsonl_path = self.csv_path.parent / (self.csv_path.stem + ".device_types.raw.jsonl")
+            validation_warning: Optional[str] = None
+
+            try:
+                write_csv(rows, self.csv_path)
+                csv_ok = True
+            except Exception as e:
+                logger.exception("CSV write failed")
+                self.finished_error.emit(f"CSV write failed: {e}")
+                return
+
+            try:
+                write_jsonl_rows(
+                    jsonl_path, rows, meta, self.base_url, cache_used, endpoint_sig or ""
+                )
+                jsonl_ok = True
+            except Exception as e:
+                logger.exception("Audit JSONL write failed: %s", e)
+
+            try:
+                write_jsonl_device_types_raw(raw_jsonl_path, device_types, self.base_url)
+                raw_ok = True
+            except Exception as e:
+                logger.exception("Raw device types JSONL write failed: %s", e)
+
+            if not jsonl_ok or not raw_ok:
+                parts = []
+                if csv_ok:
+                    parts.append("CSV succeeded")
+                if jsonl_ok:
+                    parts.append("audit JSONL succeeded")
+                if raw_ok:
+                    parts.append("raw device types JSONL succeeded")
+                failed = []
+                if not csv_ok:
+                    failed.append("CSV")
+                if not jsonl_ok:
+                    failed.append("audit JSONL")
+                if not raw_ok:
+                    failed.append("raw device types JSONL")
+                self.finished_success.emit({
+                    "csv_path": str(self.csv_path) if csv_ok else None,
+                    "jsonl_path": str(jsonl_path) if jsonl_ok else None,
+                    "raw_jsonl_path": str(raw_jsonl_path) if raw_ok else None,
+                    "validation_warning": None,
+                    "partial_failure": f"Partial export: {'; '.join(failed)} failed. Succeeded: {', '.join(parts)}.",
+                })
+                return
+
+            ok, msg = validate_export_outputs(
+                self.csv_path, jsonl_path, raw_jsonl_path, len(rows), len(device_types)
+            )
+            if not ok:
+                validation_warning = msg
+                logger.warning("Export validation: %s", msg)
+
+            self.finished_success.emit({
+                "csv_path": str(self.csv_path),
+                "jsonl_path": str(jsonl_path),
+                "raw_jsonl_path": str(raw_jsonl_path),
+                "validation_warning": validation_warning,
+                "partial_failure": None,
+            })
         except requests.exceptions.RequestException as e:
             logger.exception("Audit request failed")
             self.finished_error.emit(f"Request failed: {str(e)[:200]}")
@@ -858,7 +1063,11 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About",
-            "NetBox Power Port Audit\n\nRead-only audit of device types and power ports. Exports to CSV.",
+            "NetBox Power Port Audit\n\n"
+            "Read-only audit of device types and power ports. Exports to CSV and JSONL:\n"
+            "• CSV: power port audit rows\n"
+            "• JSONL: same rows with metadata (audit JSONL)\n"
+            "• Raw device types JSONL: full NetBox device type objects (all fields).",
         )
 
     def _start_audit(self) -> None:
@@ -909,7 +1118,9 @@ class MainWindow(QMainWindow):
                 self.cache.set(cache_key, loaded["device_types"], loaded["power_ports"], loaded.get("endpoint", ""))
                 self.cache._cache[cache_key]["ts"] = loaded.get("ts") or time.time()
         self._audit_cache_key = cache_key  # so we can persist and update sync status on success
-        self._worker = AuditWorker(client, self.cache, cache_key, cache_enabled, csv_path)
+        self._worker = AuditWorker(
+            client, self.cache, cache_key, cache_enabled, csv_path, base_url=url
+        )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_success.connect(self._on_success)
         self._worker.finished_error.connect(self._on_error)
@@ -922,7 +1133,7 @@ class MainWindow(QMainWindow):
         if total:
             self.progress_bar.setValue(int(100 * current / total))
 
-    def _on_success(self, path: str) -> None:
+    def _on_success(self, result: object) -> None:
         self.audit_btn.setEnabled(True)
         self.status_label.setText("Done")
         self.progress_bar.setValue(100)
@@ -930,7 +1141,33 @@ class MainWindow(QMainWindow):
             self.cache.save_to_disk(self._audit_cache_key)
             self.settings.setValue(SETTINGS_LAST_SYNC_TIME, time.time())
             self._set_sync_indicator_synced(time.time())
-        QMessageBox.information(self, "Audit complete", f"CSV saved to:\n{path}")
+        if not isinstance(result, dict):
+            QMessageBox.information(self, "Audit complete", str(result))
+            return
+        csv_path = result.get("csv_path")
+        jsonl_path = result.get("jsonl_path")
+        raw_jsonl_path = result.get("raw_jsonl_path")
+        partial = result.get("partial_failure")
+        validation_warning = result.get("validation_warning")
+        lines = []
+        if csv_path:
+            lines.append(f"CSV: {csv_path}")
+        if jsonl_path:
+            lines.append(f"Audit JSONL: {jsonl_path}")
+        if raw_jsonl_path:
+            lines.append(f"Raw device types JSONL: {raw_jsonl_path}")
+        msg = "Generated files:\n\n" + "\n".join(lines) if lines else "No files written."
+        if partial:
+            msg += "\n\n" + partial
+            QMessageBox.warning(self, "Audit complete (partial)", msg)
+        else:
+            QMessageBox.information(self, "Audit complete", msg)
+        if validation_warning:
+            QMessageBox.warning(
+                self,
+                "Export validation",
+                f"Validation reported issues (see log for details):\n{validation_warning}",
+            )
 
     def _on_error(self, msg: str) -> None:
         self.audit_btn.setEnabled(True)
