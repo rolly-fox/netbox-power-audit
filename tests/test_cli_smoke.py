@@ -26,6 +26,12 @@ def test_audit_power_help_returns_zero():
     assert r.returncode == 0
 
 
+def test_export_jsonl_help_returns_zero():
+    cli = ROOT / "power_audit_cli.py"
+    r = subprocess.run([sys.executable, str(cli), "export-jsonl", "--help"], capture_output=True, text=True, cwd=str(ROOT))
+    assert r.returncode == 0
+
+
 def test_research_targets_help_returns_zero():
     cli = ROOT / "power_audit_cli.py"
     r = subprocess.run([sys.executable, str(cli), "research-targets", "--help"], capture_output=True, text=True, cwd=str(ROOT))

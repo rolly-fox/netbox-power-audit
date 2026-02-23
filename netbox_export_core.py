@@ -4,17 +4,25 @@ Headless NetBox device-type + power-port export (no GUI).
 Used by power_audit_cli.py and Docker/CLI runs.
 """
 import csv
+import datetime
+import json
 import logging
 import os
+import random
 import sys
+import time
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import urljoin
+from typing import Any, Iterator, Optional
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("NetBoxExportCore")
+
+# Retry for list exports
+RETRY_STATUSES = (429, 502, 503, 504)
+MAX_RETRIES = 5
 
 # Optional truststore (no Qt)
 try:
@@ -64,6 +72,39 @@ class NetBoxClient:
             full_url = urljoin(self.base_url + "/", url.lstrip("/"))
             req_params = params or {}
         return s.get(full_url, params=req_params, timeout=self.timeout, verify=self.verify_ssl)
+
+    def _request_with_retry(self, full_url: str) -> requests.Response:
+        """GET full_url with retry on 429, 502, 503, 504 and timeouts. Exponential backoff with jitter."""
+        s = self._session_for_request()
+        last_exc = None
+        for attempt in range(MAX_RETRIES):
+            try:
+                logger.info("Page fetch start: %s", full_url)
+                r = s.get(full_url, timeout=self.timeout, verify=self.verify_ssl)
+                num_results = 0
+                if r.status_code == 200:
+                    try:
+                        num_results = len(r.json().get("results", []))
+                    except Exception:
+                        pass
+                logger.info("Page fetch end: url=%s status=%s results=%s", full_url, r.status_code, num_results)
+                if r.status_code in RETRY_STATUSES and attempt < MAX_RETRIES - 1:
+                    last_exc = requests.exceptions.HTTPError(f"HTTP {r.status_code}", response=r)
+                    delay = (2 ** attempt) + random.uniform(0, 1)
+                    logger.warning("Retryable status %s, backoff %.2fs (attempt %s)", r.status_code, delay, attempt + 1)
+                    time.sleep(delay)
+                    continue
+                r.raise_for_status()
+                return r
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                last_exc = e
+                if attempt < MAX_RETRIES - 1:
+                    delay = (2 ** attempt) + random.uniform(0, 1)
+                    logger.warning("Request error %s, backoff %.2fs (attempt %s)", e, delay, attempt + 1)
+                    time.sleep(delay)
+                else:
+                    raise
+        raise last_exc if last_exc else RuntimeError("Paginator retries exhausted")
 
     def _paginate(self, path: str, params: Optional[dict] = None) -> list:
         params = dict(params or {})
@@ -130,6 +171,51 @@ class NetBoxClient:
             if dt_id is not None:
                 power_ports_by_dt_id.setdefault(dt_id, [])
         return power_ports_by_dt_id
+
+
+def _parse_limit_offset(url: str) -> tuple[Optional[int], Optional[int]]:
+    """Parse limit and offset from URL query string. Returns (limit, offset)."""
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    limit = qs.get("limit")
+    offset = qs.get("offset")
+    try:
+        limit_val = int(limit[0]) if limit else None
+    except (TypeError, ValueError, IndexError):
+        limit_val = None
+    try:
+        offset_val = int(offset[0]) if offset else None
+    except (TypeError, ValueError, IndexError):
+        offset_val = None
+    return limit_val, offset_val
+
+
+def paginate_netbox_list(
+    client: NetBoxClient,
+    initial_url: str,
+) -> Iterator[tuple[dict, dict]]:
+    """
+    Reusable paginator: accepts list endpoint URL (or path), fetches JSON,
+    yields (record, page_meta) for each item in results[], follows 'next' until null.
+    page_meta has _raw_list_url, _page_limit, _page_offset.
+    """
+    url = (
+        initial_url
+        if initial_url.startswith("http://") or initial_url.startswith("https://")
+        else urljoin(client.base_url + "/", initial_url.lstrip("/"))
+    )
+    while url:
+        r = client._request_with_retry(url)
+        data = r.json()
+        results = data.get("results", []) if isinstance(data, dict) else []
+        if not isinstance(results, list):
+            results = []
+        limit_val, offset_val = _parse_limit_offset(url)
+        page_meta = {"_raw_list_url": url, "_page_limit": limit_val, "_page_offset": offset_val}
+        for item in results:
+            if isinstance(item, dict):
+                yield (item, page_meta)
+        url = data.get("next") if isinstance(data, dict) else None
 
 
 CSV_HEADERS = ["Manufacturer", "Model Name", "Power Port", "Name of power port", "Type", "Maximum draw", "Allocated Draw", "Description"]
@@ -199,6 +285,80 @@ def write_csv(rows: list[dict], path: Path) -> None:
         w = csv.DictWriter(f, fieldnames=CSV_HEADERS)
         w.writeheader()
         w.writerows(rows)
+
+
+def export_device_types_jsonl(
+    base_url: str,
+    token: str,
+    output_path: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+    verify_ssl: bool = True,
+    use_timestamped_filenames: bool = False,
+) -> Path:
+    """
+    Stream device types from /api/dcim/device-types/?limit=50 to a JSONL file.
+    Preserves raw API objects; adds _source_endpoint, _raw_list_url, _page_limit, _page_offset, _extracted_at.
+    Returns path written.
+    """
+    out_dir = Path(output_dir or (output_path.parent if output_path else "."))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if use_timestamped_filenames:
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+        path = out_dir / f"device_types_{ts}.jsonl"
+    else:
+        path = output_path if output_path else out_dir / "device_types.jsonl"
+    extracted_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    client = NetBoxClient(base_url, token, verify_ssl=verify_ssl)
+    count = 0
+    with open(path, "w", encoding="utf-8") as f:
+        for record, page_meta in paginate_netbox_list(client, "/api/dcim/device-types/?limit=50"):
+            obj = dict(record)
+            obj["_source_endpoint"] = "dcim/device-types"
+            obj["_raw_list_url"] = page_meta["_raw_list_url"]
+            obj["_page_limit"] = page_meta["_page_limit"]
+            obj["_page_offset"] = page_meta["_page_offset"]
+            obj["_extracted_at"] = extracted_at
+            f.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
+            count += 1
+    logger.info("Total records written to %s: %d", path, count)
+    return path
+
+
+def export_power_port_templates_jsonl(
+    base_url: str,
+    token: str,
+    output_path: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+    verify_ssl: bool = True,
+    use_timestamped_filenames: bool = False,
+) -> Path:
+    """
+    Stream power port templates from /api/dcim/power-port-templates/?limit=50 to a JSONL file.
+    Preserves raw API objects (including nested device_type); adds metadata fields.
+    Returns path written.
+    """
+    out_dir = Path(output_dir or (output_path.parent if output_path else "."))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if use_timestamped_filenames:
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+        path = out_dir / f"power_port_templates_{ts}.jsonl"
+    else:
+        path = output_path if output_path else out_dir / "power_port_templates.jsonl"
+    extracted_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    client = NetBoxClient(base_url, token, verify_ssl=verify_ssl)
+    count = 0
+    with open(path, "w", encoding="utf-8") as f:
+        for record, page_meta in paginate_netbox_list(client, "/api/dcim/power-port-templates/?limit=50"):
+            obj = dict(record)
+            obj["_source_endpoint"] = "dcim/power-port-templates"
+            obj["_raw_list_url"] = page_meta["_raw_list_url"]
+            obj["_page_limit"] = page_meta["_page_limit"]
+            obj["_page_offset"] = page_meta["_page_offset"]
+            obj["_extracted_at"] = extracted_at
+            f.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
+            count += 1
+    logger.info("Total records written to %s: %d", path, count)
+    return path
 
 
 def run_export(base_url: str, token: str, output_path: Path, verify_ssl: bool = True, dry_run: bool = False) -> int:

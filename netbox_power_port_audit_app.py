@@ -33,6 +33,11 @@ try:
 except ImportError:
     KEYRING_AVAILABLE = False
 
+from netbox_export_core import (
+    export_device_types_jsonl,
+    export_power_port_templates_jsonl,
+)
+
 from PySide6.QtCore import QSettings, QStandardPaths, QThread, Signal, Qt
 from PySide6.QtWidgets import (
     QApplication,
@@ -660,7 +665,7 @@ class IncrementalSyncWorker(QThread):
 # Audit Worker (background thread)
 # -----------------------------------------------------------------------------
 class AuditWorker(QThread):
-    finished_success = Signal(object)  # dict: csv_path, jsonl_path, raw_jsonl_path, validation_warning
+    finished_success = Signal(object)  # dict: csv_path, jsonl_path, raw_jsonl_path, device_types_list_jsonl_path, power_port_templates_list_jsonl_path, validation_warning
     finished_error = Signal(str)
     progress = Signal(int, int)  # current, total
 
@@ -672,6 +677,8 @@ class AuditWorker(QThread):
         cache_enabled: bool,
         csv_path: Path,
         base_url: str,
+        token: str = "",
+        verify_ssl: bool = True,
     ):
         super().__init__()
         self.client = client
@@ -680,6 +687,8 @@ class AuditWorker(QThread):
         self.cache_enabled = cache_enabled
         self.csv_path = csv_path
         self.base_url = base_url or ""
+        self.token = token or ""
+        self.verify_ssl = verify_ssl
 
     def run(self) -> None:
         try:
@@ -745,6 +754,29 @@ class AuditWorker(QThread):
             except Exception as e:
                 logger.exception("Raw device types JSONL write failed: %s", e)
 
+            # List-API raw JSONL (device_types.jsonl, power_port_templates.jsonl) for peer engineering
+            dt_list_path: Optional[Path] = None
+            ppt_list_path: Optional[Path] = None
+            if self.base_url and self.token:
+                try:
+                    dt_list_path = export_device_types_jsonl(
+                        self.base_url,
+                        self.token,
+                        output_dir=self.csv_path.parent,
+                        verify_ssl=self.verify_ssl,
+                    )
+                except Exception as e:
+                    logger.exception("device_types.jsonl (list API) export failed: %s", e)
+                try:
+                    ppt_list_path = export_power_port_templates_jsonl(
+                        self.base_url,
+                        self.token,
+                        output_dir=self.csv_path.parent,
+                        verify_ssl=self.verify_ssl,
+                    )
+                except Exception as e:
+                    logger.exception("power_port_templates.jsonl (list API) export failed: %s", e)
+
             if not jsonl_ok or not raw_ok:
                 parts = []
                 if csv_ok:
@@ -764,6 +796,8 @@ class AuditWorker(QThread):
                     "csv_path": str(self.csv_path) if csv_ok else None,
                     "jsonl_path": str(jsonl_path) if jsonl_ok else None,
                     "raw_jsonl_path": str(raw_jsonl_path) if raw_ok else None,
+                    "device_types_list_jsonl_path": str(dt_list_path) if dt_list_path else None,
+                    "power_port_templates_list_jsonl_path": str(ppt_list_path) if ppt_list_path else None,
                     "validation_warning": None,
                     "partial_failure": f"Partial export: {'; '.join(failed)} failed. Succeeded: {', '.join(parts)}.",
                 })
@@ -780,6 +814,8 @@ class AuditWorker(QThread):
                 "csv_path": str(self.csv_path),
                 "jsonl_path": str(jsonl_path),
                 "raw_jsonl_path": str(raw_jsonl_path),
+                "device_types_list_jsonl_path": str(dt_list_path) if dt_list_path else None,
+                "power_port_templates_list_jsonl_path": str(ppt_list_path) if ppt_list_path else None,
                 "validation_warning": validation_warning,
                 "partial_failure": None,
             })
@@ -1066,8 +1102,10 @@ class MainWindow(QMainWindow):
             "NetBox Power Port Audit\n\n"
             "Read-only audit of device types and power ports. Exports to CSV and JSONL:\n"
             "• CSV: power port audit rows\n"
-            "• JSONL: same rows with metadata (audit JSONL)\n"
-            "• Raw device types JSONL: full NetBox device type objects (all fields).",
+            "• Audit JSONL: same rows with metadata\n"
+            "• Raw device types JSONL: full NetBox device type objects (all fields)\n"
+            "• device_types.jsonl: list-API raw export (paginated, with metadata)\n"
+            "• power_port_templates.jsonl: list-API raw export (paginated, with metadata).",
         )
 
     def _start_audit(self) -> None:
@@ -1119,7 +1157,14 @@ class MainWindow(QMainWindow):
                 self.cache._cache[cache_key]["ts"] = loaded.get("ts") or time.time()
         self._audit_cache_key = cache_key  # so we can persist and update sync status on success
         self._worker = AuditWorker(
-            client, self.cache, cache_key, cache_enabled, csv_path, base_url=url
+            client,
+            self.cache,
+            cache_key,
+            cache_enabled,
+            csv_path,
+            base_url=url,
+            token=token,
+            verify_ssl=verify,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_success.connect(self._on_success)
@@ -1147,6 +1192,8 @@ class MainWindow(QMainWindow):
         csv_path = result.get("csv_path")
         jsonl_path = result.get("jsonl_path")
         raw_jsonl_path = result.get("raw_jsonl_path")
+        dt_list_path = result.get("device_types_list_jsonl_path")
+        ppt_list_path = result.get("power_port_templates_list_jsonl_path")
         partial = result.get("partial_failure")
         validation_warning = result.get("validation_warning")
         lines = []
@@ -1156,6 +1203,10 @@ class MainWindow(QMainWindow):
             lines.append(f"Audit JSONL: {jsonl_path}")
         if raw_jsonl_path:
             lines.append(f"Raw device types JSONL: {raw_jsonl_path}")
+        if dt_list_path:
+            lines.append(f"device_types.jsonl (list API): {dt_list_path}")
+        if ppt_list_path:
+            lines.append(f"power_port_templates.jsonl (list API): {ppt_list_path}")
         msg = "Generated files:\n\n" + "\n".join(lines) if lines else "No files written."
         if partial:
             msg += "\n\n" + partial
